@@ -1,8 +1,8 @@
-import { assign, createActor, raise, setup } from "xstate";
+import { assign, createActor, setup, fromPromise } from "xstate";
 import { speechstate } from "speechstate";
 import type { Settings } from "speechstate";
 
-import type { DMEvents, DMContext } from "./types";
+import type { DMEvents, DMContext, Message } from "./types";
 
 import { KEY } from "./azure";
 
@@ -31,90 +31,184 @@ const dmMachine = setup({
     sst_prepare: ({ context }) => context.spstRef.send({ type: "PREPARE" }),
     sst_listen: ({ context }) => context.spstRef.send({ type: "LISTEN" }),
   },
+  actors: {
+    getModels: fromPromise<any, null>(()=>
+      fetch("http://localhost:11434/api/tags").then((response) => response.json())
+    ),
+    getChatCompletion: fromPromise<any, Message[]>(({input}) => {
+      const body = {
+        model: "llama3.2",
+        stream: false,
+        temperature: 0.7,
+        messages: input
+      };
+      return fetch("http://localhost:11434/api/chat", {
+        method: "POST",
+        body: JSON.stringify(body),
+      }).then(response => response.json());
+    }),
+  },
 }).createMachine({
   id: "DM",
   context: ({ spawn }) => ({
     spstRef: spawn(speechstate, { input: settings }),
-    informationState: { latestMove: "ping" },
+    informationState: { latestMove: " " },
     lastResult: "",
+    ollamaModels: [],
+    messages: [
+      {
+        role: "system",
+        content:
+          "You are a conversational voice assistant. Keep your responses brief and casual between 1 to 2 sentences maximum",
+      },
+    ] as Message[],
   }),
   initial: "Prepare",
   states: {
     Prepare: {
       entry: "sst_prepare",
       on: {
-        ASRTTS_READY: "Main",
+        ASRTTS_READY: "GetModels",
       },
     },
-    Main: {
-      type: "parallel",
+    GetModels: {
+      invoke: {
+        src: "getModels",
+        input: null,
+        onDone: {
+          target: "Greeting",
+          actions: assign(({event}) => ({
+            ollamaModels: event.output.models.map((x: any)=> x.name),
+          })),
+        },
+        onError: {
+          target: "Greeting",
+        },
+      },
+    },
+    // for llm to start convo by generating a greeting 
+    Greeting: {
+      invoke: {
+        src: "getChatCompletion",
+        input: ({ context }) => [
+          ...context.messages,
+          {
+            role: "user",
+            content: "Generate a short and friendly greeting to start the conversation.",
+          },
+        ],
+        onDone: {
+          target: "Loop",
+          actions: assign({
+            messages: ({ context, event }) => {
+              const content = event.output?.message?.content 
+                ?? "Hi, I am your personal assistant! How may I help you today?";
+              return [
+                ...context.messages,
+                {
+                  role: "assistant",
+                  content,
+                },
+              ];
+            },
+          }),
+        },
+        onError: {
+          target: "Loop",
+          actions: assign({
+            messages: ({ context }) => [
+              ...context.messages,
+              {
+                role: "assistant",
+                content: "Hi, I am your personal assistant! How may I help you today?",
+              },
+            ],
+          }),
+        },
+      },
+    },
+    Loop: {
+      initial: "Speaking",
       states: {
-        Interpret: {
-          initial: "Idle",
-          states: {
-            Idle: {
-              on: { SPEAK_COMPLETE: "Recognising" },
-            },
-            Recognising: {
-              entry: "sst_listen",
-              on: {
-                LISTEN_COMPLETE: {
-                  target: "Idle",
-                  actions: raise(({ context }) => ({
-                    type: "SAYS",
-                    value: context.lastResult,
-                  })),
-                },
-                RECOGNISED: {
-                  actions: assign(({ event }) => ({
-                    lastResult: event.value[0].utterance,
-                  })),
-                },
+        Speaking: {
+          entry: ({ context }) =>
+            context.spstRef.send({
+              type: "SPEAK",
+              value: {
+                utterance:
+                  context.messages[context.messages.length - 1].content,
               },
+            }),
+          on: {
+            SPEAK_COMPLETE: "Ask",
+          },
+        },
+
+        Ask: {
+          entry: "sst_listen",
+          on: {
+            RECOGNISED: {
+              target: "ChatCompletion",
+              actions: assign({
+                messages: ({ context, event }) => [
+                  ...context.messages,
+                  {
+                    role: "user",
+                    content: event.value[0].utterance,
+                  },
+                ],
+              }),
+            },
+
+            ASR_NOINPUT: {
+              target: "ChatCompletion",
+              actions: assign({
+                messages: ({ context }) => [
+                  ...context.messages,
+                  {
+                    role: "user",
+                    content:
+                      "The user did not respond. Ask again or check if they are still there.",
+                  },
+                ],
+              }),
             },
           },
         },
-        Generate: {
-          initial: "Idle",
-          states: {
-            Speaking: {
-              entry: ({ context, event }) =>
-                context.spstRef.send({
-                  type: "SPEAK",
-                  value: { utterance: (event as any).value },
-                }),
-              on: { SPEAK_COMPLETE: "Idle" },
-            },
-            Idle: {
-              on: { NEXT_MOVE: "Speaking" },
-            },
-          },
-        },
-        Process: {
-          initial: "Select",
-          states: {
-            Select: {
-              always: {
-                guard: ({ context }) =>
-                  context.informationState.latestMove !== "",
-                actions: raise(({ context }) => ({
-                  type: "NEXT_MOVE",
-                  value: context.informationState.latestMove,
-                })),
-                target: "Update",
-              },
-            },
-            Update: {
-              entry: assign({ informationState: { latestMove: "" } }),
-              on: {
-                SAYS: {
-                  target: "Select",
-                  actions: assign(({ event }) => ({
-                    informationState: { latestMove: event.value },
-                  })),
+
+        //LLm generating assistant message after each dialogue exchange
+        ChatCompletion: {
+          invoke: {
+            src: "getChatCompletion",
+            input: ({ context }) => context.messages,
+            onDone: {
+              target: "Speaking",
+              actions: assign({
+                messages: ({ context, event }) => {
+                  const content = event.output?.message?.content 
+                    ?? "(I could not understand the statement. Could you try again?)";
+                  return [
+                    ...context.messages,
+                    {
+                      role: "assistant",
+                      content,
+                    },
+                  ];
                 },
-              },
+              }),
             },
+            onError: {
+              target: "Speaking",
+              actions: assign({ 
+                messages: ({ context }) => [
+                  ...context.messages,
+                  {
+                    role: "assistant",
+                    content: "Seems like something went wrong! Could you try again?",
+                  },
+                ],
+              }),
+          },
           },
         },
       },
